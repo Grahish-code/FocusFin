@@ -1,5 +1,7 @@
 import 'package:uuid/uuid.dart';
 
+import '../../bank_accounts/services/account_number_extractor.dart';
+
 /// Represents a parsed bank transaction_UI from an SMS.
 class ParsedTransaction {
   final String id;
@@ -11,6 +13,9 @@ class ParsedTransaction {
   final String rawSms;
   final String? source;   // Bank name
 
+  /// Account / card numbers found in the SMS, in order of appearance.
+  final List<AccountRef> accountRefs;
+
   ParsedTransaction({
     required this.id,
     required this.amount,
@@ -20,6 +25,7 @@ class ParsedTransaction {
     required this.createdAt,
     required this.rawSms,
     this.source,
+    this.accountRefs = const [],
   });
 }
 
@@ -38,6 +44,12 @@ class TransactionService {
     print('💬 [TransactionService] Body: $body');
 
     final now = receivedAt ?? DateTime.now();
+
+    // Step 0 — credit card SMS are not money leaving the savings account.
+    if (AccountNumberExtractor.isCreditCardSms(body)) {
+      print('💬 [TransactionService] ⚠️ Credit card SMS — skipping.');
+      return null;
+    }
 
     // Step 1 — detect transaction_UI type
     final type = _detectType(body);
@@ -59,6 +71,11 @@ class TransactionService {
     final balance = _extractBalance(body);
     print('💬 [TransactionService] Balance extracted: ${balance ?? "not found"}');
 
+    // Step 4 — account / card numbers (matching against saved accounts is
+    // done by the bank accounts provider).
+    final refs = AccountNumberExtractor.extractAll(body);
+    print('💬 [TransactionService] Account refs: $refs');
+
     final transaction = ParsedTransaction(
       id:        _uuid.v4(),
       amount:    amount,
@@ -68,6 +85,7 @@ class TransactionService {
       createdAt: DateTime.now().toIso8601String(),
       rawSms:    body,
       source:    bankName,
+      accountRefs: refs,
     );
 
     print('💬 [TransactionService] ✅ ParsedTransaction ready — id=${transaction.id}');
@@ -77,7 +95,33 @@ class TransactionService {
   // ─── Type detection ───────────────────────────────────────────────────────
 
   String? _detectType(String body) {
-    final lower = body.toLowerCase();
+    // Ignore "credit card" / "debit card" so a card name never decides the
+    // direction (e.g. "credited ... refund on Debit Card").
+    final lower = body
+        .toLowerCase()
+        .replaceAll(RegExp(r'(?:credit|debit)\s*card'), ' card ');
+
+    // Pass 1 — explicit verbs; whichever appears first in the SMS wins.
+    const strong = {
+      'debited': 'debit', 'withdrawn': 'debit', 'spent': 'debit',
+      'deducted': 'debit', 'sent': 'debit', 'paid': 'debit',
+      'credited': 'credit', 'received': 'credit', 'deposited': 'credit',
+    };
+    int bestPos = -1;
+    String? bestType;
+    strong.forEach((kw, t) {
+      final m = RegExp('\\b$kw\\b').firstMatch(lower);
+      if (m != null && (bestPos == -1 || m.start < bestPos)) {
+        bestPos = m.start;
+        bestType = t;
+      }
+    });
+    if (bestType != null) {
+      print('💬 [TransactionService] Strong keyword matched → $bestType');
+      return bestType;
+    }
+
+    // Pass 2 — the older, looser keyword lists.
 
     // Credit keywords
     final creditPatterns = [

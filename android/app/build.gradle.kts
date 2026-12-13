@@ -43,3 +43,8 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // 15-minute background check of the SMS inbox (InboxScanWorker.kt).
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+}

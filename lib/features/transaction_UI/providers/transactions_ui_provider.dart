@@ -1,5 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
+import '../../bank_accounts/providers/bank_accounts_provider.dart';
+import '../../sms/providers/balance_provider.dart';
 import '../../database/providers/database_provider.dart';
 import '../../transactions/providers/transaction_provider.dart';
 
@@ -114,6 +116,10 @@ class TransactionUINotifier extends Notifier<TransactionUIState> {
 
     // Fetch last known balance
     final lastTx = await dbService.fetchLatestBalanceTransaction();
+    // With exactly one saved account, a hand-added transaction belongs to it.
+    // (Its balance is then computed per account, so no global balance is stored.)
+    final accounts = ref.read(bankAccountsProvider).accounts;
+    final String? accountId = accounts.length == 1 ? accounts.first.account.id : null;
     double currentBalance = lastTx?['balance'] ?? 0.0;
 
     // Calculate new balance
@@ -128,12 +134,14 @@ class TransactionUINotifier extends Notifier<TransactionUIState> {
       createdAt: DateTime.now().toIso8601String(),
       category: category,
       note: note,
-      balance: newBalance,
+      balance: accountId == null ? newBalance : null,
       source: 'Manual Entry',
+      accountId: accountId,
     );
 
     // Refresh the main transaction provider (which triggers the ref.listen above)
     ref.read(transactionProvider.notifier).fetchTransactions();
+    if (accountId != null) ref.read(balanceProvider.notifier).fetchBalance();
   }
 }
 

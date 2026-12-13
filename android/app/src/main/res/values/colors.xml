@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Same as AppColors.bgLight, so the splash blends into the app. -->
+    <color name="splash_background">#F4F3EF</color>
+</resources>

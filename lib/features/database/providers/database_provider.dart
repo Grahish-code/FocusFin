@@ -61,7 +61,8 @@ class DatabaseNotifier extends Notifier<DatabaseState> {
     state = state.copyWith(isLoading: true, errorMessage: null);
 
     try {
-      final encryptionKey = await _keystoreService.getKey();
+      final encryptionKey =
+          await _keystoreService.getKey().timeout(const Duration(seconds: 8));
 
       if (encryptionKey == null) {
         // Key not found — uninstall/reinstall wiped the keystore
@@ -69,12 +70,15 @@ class DatabaseNotifier extends Notifier<DatabaseState> {
         return false;
       }
 
-      await _databaseService.openEncryptedDatabase(encryptionKey);
+      await _databaseService
+          .openEncryptedDatabase(encryptionKey)
+          .timeout(const Duration(seconds: 20));
 
       state = state.copyWith(isOpen: true, isLoading: false);
       return true;
 
     } catch (e) {
+      print('🗄️ [DatabaseNotifier] ❌ openWithStoredKey failed: $e');
       state = state.copyWith(
         isLoading: false,
         errorMessage: 'Failed to open database',
@@ -89,8 +93,15 @@ class DatabaseNotifier extends Notifier<DatabaseState> {
   }
 
   // Exposes whether a stored key exists — used to distinguish lost key vs DB error
+  // A keystore that can't be read (e.g. data restored from a backup onto a
+  // reinstall) counts as "no key", so the user is asked for the master password.
   Future<String?> getStoredKey() async {
-    return await _keystoreService.getKey();
+    try {
+      return await _keystoreService.getKey().timeout(const Duration(seconds: 8));
+    } catch (e) {
+      print('🗄️ [DatabaseNotifier] ⚠️ Could not read stored key: $e');
+      return null;
+    }
   }
 
   // Called on logout

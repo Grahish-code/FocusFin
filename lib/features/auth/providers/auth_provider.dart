@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../../../core/startup/firebase_startup.dart';
 import '../../database/providers/database_provider.dart';
 
 class AuthState {
@@ -42,7 +43,7 @@ class AuthState {
 }
 
 class AuthNotifier extends Notifier<AuthState> {
-  final _auth = FirebaseAuth.instance;
+  FirebaseAuth get _auth => FirebaseAuth.instance;
   final _secureStorage = const FlutterSecureStorage();
 
   final Completer<void> _readyCompleter = Completer<void>();
@@ -51,11 +52,49 @@ class AuthNotifier extends Notifier<AuthState> {
   @override
   AuthState build() {
     _initAuthListener();
+    // Safety net: if the start-up check hasn't finished after 25 s, show the
+    // login screen instead of spinning forever.
+    Future.delayed(const Duration(seconds: 25), () {
+      try {
+        if (ref.mounted && state.isCheckingAuth) {
+          print('🔒 [AuthNotifier] ⚠️ Start-up check timed out — showing login.');
+          state = state.copyWith(isCheckingAuth: false, isAuthenticated: false);
+        }
+      } catch (_) {}
+    });
     return AuthState();
   }
 
-  void _initAuthListener() {
-    _auth.authStateChanges().listen((User? user) async {
+  Future<void> _initAuthListener() async {
+    // main() no longer waits for Firebase, so wait for it here.
+    await ensureFirebaseReady();
+    final Stream<User?> changes;
+    try {
+      changes = _auth.authStateChanges();
+    } catch (e) {
+      print('🔒 [AuthNotifier] ❌ FirebaseAuth unavailable: $e');
+      Future.microtask(() => state = state.copyWith(
+            isCheckingAuth: false,
+            isAuthenticated: false,
+            errorMessage: 'Could not reach sign-in service. Restart the app.',
+          ));
+      return;
+    }
+    changes.listen((User? user) async {
+      try {
+        await _onAuthChanged(user);
+      } catch (e, st) {
+        // Any failure here used to leave isCheckingAuth = true for ever.
+        print('🔒 [AuthNotifier] ❌ Auto-login crashed: $e\n$st');
+        state = state.copyWith(isCheckingAuth: false, isAuthenticated: false);
+      }
+    }, onError: (Object e) {
+      print('🔒 [AuthNotifier] ❌ authStateChanges error: $e');
+      state = state.copyWith(isCheckingAuth: false, isAuthenticated: false);
+    });
+  }
+
+  Future<void> _onAuthChanged(User? user) async {
       if (user != null) {
         // ✅ THE FIX: If login() is already handling this sign-in, skip.
         // This prevents the race condition where biometric login() and the
@@ -93,7 +132,6 @@ class AuthNotifier extends Notifier<AuthState> {
           isAuthenticated: false,
         );
       }
-    });
   }
 
   String _padPin(String pin) {

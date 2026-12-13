@@ -7,12 +7,16 @@
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <!-- Lets setup ask to turn off battery optimisation so SMS capture isn't frozen. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
 
 
 
     <application
         android:label="FocusFin"
         android:name="${applicationName}"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher">
 
 
@@ -49,6 +53,15 @@
             android:name=".OverlayService"
             android:exported="false"
             android:foregroundServiceType="shortService"/>
+
+        <!-- Standard SMS path: woken for every incoming SMS, even when the app is closed. -->
+        <receiver android:name=".SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
 
         <service android:name=".SmsBroadcastReceiver"
             android:label="FocusFin Notification Listener"

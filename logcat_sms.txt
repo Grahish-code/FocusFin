@@ -1,0 +1,5 @@
+﻿11-25 23:27:15.071 V/NotificationListeners( 2205): Not registering ComponentInfo{com.example.focus_fin/com.example.focus_fin.SmsBroadcastReceiver} is already bound
+11-25 23:27:17.500 I/AppsFilter( 2205): interaction: PackageSetting{3f65153 com.example.flutter_fundamentals/10815} -> PackageSetting{466d9cd com.coloros.securepay/10172} BLOCKED
+11-25 23:27:17.500 I/AppsFilter( 2205): interaction: PackageSetting{d555f89 com.example.manosahoyog_flutter/10089} -> PackageSetting{466d9cd com.coloros.securepay/10172} BLOCKED
+11-25 23:27:17.500 I/AppsFilter( 2205): interaction: PackageSetting{609e29a com.example.movement_detector_flutter/10652} -> PackageSetting{466d9cd com.coloros.securepay/10172} BLOCKED
+11-25 23:27:17.500 I/AppsFilter( 2205): interaction: PackageSetting{9aeaba8 com.example.flutter_movement_detector/10065} -> PackageSetting{466d9cd com.coloros.securepay/10172} BLOCKED

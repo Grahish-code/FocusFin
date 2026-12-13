@@ -11,6 +11,8 @@ import '../../App/theme_provider.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../auth/providers/biometric_provider.dart';
 import '../../setup/providers/setup_provider.dart';
+import '../components/bank_info_sheet.dart';
+import '../components/sms_activity_sheet.dart';
 
 
 
@@ -58,6 +60,13 @@ class ProfileScreen extends ConsumerWidget {
                     icon: Icons.shield_outlined,
                     label: "Security & Passwords",
                     onTap: () => _showBottomSheet(context, const _SecuritySheet()),
+                  ),
+                  const AppTileDivider(),
+                  AppProfileTile(
+                    icon: Icons.account_balance_outlined,
+                    label: "Bank Information",
+                    trailingText: _bankCountLabel(ref.watch(setupProvider).selectedBankNames.length),
+                    onTap: () => _showBottomSheet(context, const BankInfoSheet()),
                   ),
                 ],
               ),
@@ -124,6 +133,12 @@ class ProfileScreen extends ConsumerWidget {
               child: Column(
                 children: [
                   AppProfileTile(
+                    icon: Icons.sms_outlined,
+                    label: "SMS Activity",
+                    onTap: () => _showBottomSheet(context, const SmsActivitySheet()),
+                  ),
+                  const AppTileDivider(),
+                  AppProfileTile(
                     icon: Icons.file_download_outlined,
                     label: "Export Data",
                     onTap: () => _showBottomSheet(context, const AppComingSoonSheet(title: "Export Data")),
@@ -179,6 +194,8 @@ class ProfileScreen extends ConsumerWidget {
   }
 
   // Bottom Sheet Helper Function
+  String? _bankCountLabel(int n) => n == 0 ? null : (n == 1 ? '1 bank' : '$n banks');
+
   void _showBottomSheet(BuildContext context, Widget child) {
     showModalBottomSheet(
       context: context,

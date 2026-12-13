@@ -173,22 +173,47 @@ class StickyBalanceHeaderDelegate extends SliverPersistentHeaderDelegate {
                           ),
                         ),
                         const SizedBox(height: 12),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: Text(
-                            isVisible && balanceState.dateFormatted != null
-                                ? 'Updated ${balanceState.dateFormatted}'
-                                : (isVisible ? 'No recent transactions' : 'Tap to unlock your balance'),
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 0.2),
-                          ),
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withOpacity(0.15),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: Text(
+                                  _statusLine(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.2),
+                                ),
+                              ),
+                            ),
+                            // Accounts that still need a starting balance.
+                            if (isVisible && balanceState.missingAccountCount > 0) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: AppColors.amber.withOpacity(0.22),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: Text(
+                                  '+${balanceState.missingAccountCount} without balance',
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.2),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ],
                     ),
@@ -199,6 +224,19 @@ class StickyBalanceHeaderDelegate extends SliverPersistentHeaderDelegate {
         ),
       ),
     );
+  }
+
+  /// "2 accounts · Updated 24th November 2026", or the older single-balance text.
+  String _statusLine() {
+    if (!isVisible) return 'Tap to unlock your balance';
+    final int known = balanceState.knownAccountCount;
+    final String? date = balanceState.dateFormatted;
+    if (balanceState.accountCount > 0) {
+      if (known == 0) return 'Add a balance in Profile › Bank Information';
+      final label = known == 1 ? '1 account' : '$known accounts';
+      return date != null ? '$label · Updated $date' : label;
+    }
+    return date != null ? 'Updated $date' : 'No recent transactions';
   }
 
   @override

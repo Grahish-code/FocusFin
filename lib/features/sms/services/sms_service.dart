@@ -2,7 +2,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/bank_sender_ids.dart';
+import '../../bank_accounts/services/account_number_extractor.dart';
+import '../../database/providers/database_provider.dart';
+import '../../setup/providers/setup_provider.dart';
 import '../../transactions/providers/transaction_provider.dart';
+import 'sms_debug_log.dart';
 
 class BalanceResult {
   final String balance;
@@ -37,127 +41,243 @@ class SmsListenerService {
 
   SmsListenerService(this._ref);
 
+  bool _draining = false;
+
+  // Native SmsStore rows being saved right now, and rows already saved in
+  // this session, so a row delivered live and by a drain is saved once.
+  final Set<int> _inFlight = {};
+  final Set<int> _done = {};
+
   /// Call this once from main.dart to start listening for incoming bank SMS.
   void initialize({Future<void>? appReadyFuture}) {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'onSmSReceived') {
-        // existing — no category, insert with null
-        final args = call.arguments as Map;
-        await _routeSmsToTransactionProvider(args);
-
-      } else if (call.method == 'onCategorySelected') {
-        // NEW — comes live from the overlay with category already picked
-        final args = call.arguments as Map;
-        await _routeSmsWithCategoryToProvider(args);
+      final args = Map<dynamic, dynamic>.from(call.arguments as Map);
+      switch (call.method) {
+        case 'onSmSReceived':
+          // From the Android listener when there is no popup permission.
+          await _handleRow(args, category: null, live: true);
+        case 'onCategorySelected':
+          // From the popup. An empty category means it was dismissed.
+          await _handleRow(args, category: args['category'] as String?, live: true);
       }
+      return null;
     });
 
     print('📡 [SmsListenerService] ✅ Listener active.');
-    _processMissedMessagesQueue(appReadyFuture: appReadyFuture);
-    _processCategoryQueue(appReadyFuture: appReadyFuture); // NEW
+    _drainAfter(appReadyFuture);
   }
 
-  /// NEW: Fetches the background queue and processes them
-  Future<void> _processMissedMessagesQueue({Future<void>? appReadyFuture}) async {
+  Future<void> _drainAfter(Future<void>? appReadyFuture) async {
+    if (appReadyFuture != null) {
+      print('📡 [SmsListenerService] ⏳ Waiting for DB + auth to be ready...');
+      await appReadyFuture;
+    }
+    await drainQueues();
+  }
+
+  /// Saves SMS that Android kept while the app was closed or locked.
+  /// Safe to call often (main.dart calls it on every resume).
+  Future<void> drainQueues() async {
+    if (_draining) return;
+    _draining = true;
     try {
-      print('📡 [SmsListenerService] Checking for missed messages in the background queue...');
-
-      if (appReadyFuture != null) {
-        print('📡 [SmsListenerService] ⏳ Waiting for DB + auth to be ready...');
-        await appReadyFuture;
-        print('📡 [SmsListenerService] ✅ App ready. Now draining queue...');
-      }
-
-      final List<dynamic>? missedMessages = await _channel.invokeMethod('getAndClearMissedSmsQueue');
-
-      if (missedMessages != null && missedMessages.isNotEmpty) {
-        print('📡 [SmsListenerService] 📥 Found ${missedMessages.length} missed messages! Processing...');
-        for (var msg in missedMessages) {
-          await _routeSmsToTransactionProvider(Map<String, dynamic>.from(msg));
-        }
-        print('📡 [SmsListenerService] ✅ Finished processing missed messages.');
-      } else {
-        print('📡 [SmsListenerService] No missed messages in queue.');
-      }
-    } catch (e) {
-      print('📡 [SmsListenerService] ⚠️ Failed to fetch missed SMS queue: $e');
+      // Safety net: pick up bank SMS in the inbox that both listeners missed.
+      // Runs even while locked; found SMS wait natively until the DB opens.
+      await _scanInbox('app opened');
+      if (!_ref.read(databaseProvider.notifier).databaseService.isOpen) return;
+      // Queues from older app versions (SharedPreferences).
+      await _drainQueue('getAndClearMissedSmsQueue', withCategory: false);
+      await _drainQueue('getAndClearCategoryQueue', withCategory: true);
+      // Native durable inbox (SmsStore).
+      await _drainNativeInbox();
+    } finally {
+      _draining = false;
     }
   }
 
-  /// Drains the category queue on app launch (same pattern as missed SMS queue)
-  Future<void> _processCategoryQueue({Future<void>? appReadyFuture}) async {
+  Future<void> _scanInbox(String reason) async {
     try {
-      if (appReadyFuture != null) await appReadyFuture;
-
-      final List<dynamic>? queued = await _channel.invokeMethod('getAndClearCategoryQueue');
-
-      if (queued != null && queued.isNotEmpty) {
-        print('📡 [SmsListenerService] 📥 Found ${queued.length} queued categorized transactions.');
-        for (var item in queued) {
-          await _routeSmsWithCategoryToProvider(Map<String, dynamic>.from(item));
-        }
-      }
+      await _channel.invokeMethod('scanInbox', {'reason': reason});
     } catch (e) {
-      print('📡 [SmsListenerService] ⚠️ Failed to drain category queue: $e');
+      print('📡 [SmsListenerService] ⚠️ scanInbox failed: $e');
     }
   }
 
-  /// Handles an SMS that already has a category (from overlay — live or queued)
-  Future<void> _routeSmsWithCategoryToProvider(Map<dynamic, dynamic> args) async {
-    final sender    = (args['sender']   as String? ?? '').trim();
-    final body      = (args['body']     as String? ?? '').trim();
-    final category  = (args['category'] as String? ?? '').trim();
-    final tsMs      = args['timestamp'] as int?;
+  Future<void> _drainNativeInbox() async {
+    try {
+      final List<dynamic>? rows = await _channel.invokeMethod('getReadySms');
+      if (rows == null || rows.isEmpty) return;
+      print('📡 [SmsListenerService] 📥 getReadySms → ${rows.length} row(s).');
+      for (final row in rows) {
+        final args = Map<dynamic, dynamic>.from(row as Map);
+        await _handleRow(args, category: args['category'] as String?);
+      }
+    } catch (e) {
+      print('📡 [SmsListenerService] ⚠️ getReadySms failed: $e');
+    }
+  }
 
-    final strippedSender = _stripCarrierPrefix(sender);
-    final bankName = kSenderIdToBankName[strippedSender];
-
-    if (bankName == null) {
-      print('📡 [SmsListenerService] ⚠️ Sender "$strippedSender" not in bank map — ignoring.');
+  /// Saves one native SmsStore row (live from Android or from a drain) and
+  /// marks it processed so it is never saved twice or lost.
+  Future<void> _handleRow(Map<dynamic, dynamic> args,
+      {String? category, bool live = false}) async {
+    final rowId = (args['rowId'] as num?)?.toInt();
+    if (rowId == null) {
+      await _routeSms(args, category: category, live: live);
       return;
     }
-
-    final receivedAt = tsMs != null
-        ? DateTime.fromMillisecondsSinceEpoch(tsMs)
-        : DateTime.now();
-
-    // Hand off with category already known
-    await _ref.read(transactionProvider.notifier).handleIncomingSmsWithCategory(
-      sender:     sender,
-      body:       body,
-      bankName:   bankName,
-      category:   category,
-      receivedAt: receivedAt,
-    );
+    if (_done.contains(rowId) || !_inFlight.add(rowId)) return;
+    try {
+      final finished = await _routeSms(args, category: category, live: live);
+      if (finished) {
+        _done.add(rowId);
+        await _channel.invokeMethod('markSmsProcessed', {'ids': [rowId]});
+      }
+    } finally {
+      _inFlight.remove(rowId);
+    }
   }
 
-  /// HELPER: Standardizes how we handle an SMS payload (used by both Live and Queued messages)
-  Future<void> _routeSmsToTransactionProvider(Map<dynamic, dynamic> args) async {
+  Future<void> _drainQueue(String method, {required bool withCategory}) async {
+    try {
+      final List<dynamic>? items = await _channel.invokeMethod(method);
+      if (items == null || items.isEmpty) return;
+      print('📡 [SmsListenerService] 📥 $method → ${items.length} item(s).');
+      for (final item in items) {
+        final args = Map<dynamic, dynamic>.from(item as Map);
+        await _routeSms(args,
+            category: withCategory ? args['category'] as String? : null);
+      }
+    } catch (e) {
+      print('📡 [SmsListenerService] ⚠️ $method failed: $e');
+    }
+  }
+
+  /// Turns one SMS (live or queued) into a saved transaction and writes what
+  /// happened to the SMS activity log. When [live] and the database is still
+  /// locked, throws so Android keeps the SMS in its queue for later.
+  /// Returns true when the SMS is finished with (saved, or skipped for good),
+  /// false when it should be tried again later.
+  Future<bool> _routeSms(Map<dynamic, dynamic> args,
+      {String? category, bool live = false}) async {
     final sender = (args['sender'] as String? ?? '').trim();
-    final body   = (args['body']   as String? ?? '').trim();
-    final tsMs   = args['timestamp'] as int?;
+    final body = (args['body'] as String? ?? '').trim();
+    final tsMs = (args['timestamp'] as num?)?.toInt();
+    final cat = (category ?? '').trim();
 
-    print('📡 [SmsListenerService] Processing SMS from sender="$sender"');
+    print('📡 [SmsListenerService] Processing SMS from sender="$sender" category="$cat"');
 
-    final strippedSender = _stripCarrierPrefix(sender);
-    final bankName = kSenderIdToBankName[strippedSender];
-
+    final bankName = resolveBankName(sender) ?? await _bankFromContent(body);
     if (bankName == null) {
-      print('📡 [SmsListenerService] ⚠️ Sender "$strippedSender" not in bank map — ignoring SMS.');
-      return;
+      await SmsDebugLog.add('Not saved: could not tell which bank this SMS is from');
+      return true;
+    }
+
+    if (!_ref.read(databaseProvider.notifier).databaseService.isOpen) {
+      if (live) {
+        await SmsDebugLog.add('App is locked: $bankName SMS kept until you log in');
+        throw PlatformException(code: 'DB_NOT_OPEN', message: 'database is locked');
+      }
+      await SmsDebugLog.add('Not saved: database is locked ($bankName SMS)');
+      return false;
     }
 
     final receivedAt = tsMs != null
         ? DateTime.fromMillisecondsSinceEpoch(tsMs)
         : DateTime.now();
 
-    // Hand off to Riverpod
-    await _ref.read(transactionProvider.notifier).handleIncomingSms(
-      sender:     sender,
-      body:       body,
-      bankName:   bankName,
-      receivedAt: receivedAt,
-    );
+    final notifier = _ref.read(transactionProvider.notifier);
+    final outcome = cat.isEmpty
+        ? await notifier.handleIncomingSms(
+            sender: sender, body: body, bankName: bankName, receivedAt: receivedAt)
+        : await notifier.handleIncomingSmsWithCategory(
+            sender: sender, body: body, bankName: bankName,
+            category: cat, receivedAt: receivedAt);
+    await SmsDebugLog.add(outcome);
+    return true;
+  }
+
+  static const Map<String, List<String>> _bankShortNames = {
+    'State Bank of India': ['SBI'],
+    'Punjab National Bank': ['PNB'],
+    'HDFC Bank': ['HDFC'],
+    'ICICI Bank': ['ICICI'],
+    'Axis Bank': ['Axis'],
+    'Kotak Mahindra Bank': ['Kotak'],
+    'Bank of Baroda': ['BOB', 'Baroda'],
+    'Canara Bank': ['Canara'],
+    'Union Bank of India': ['Union Bank'],
+    'IndusInd Bank': ['IndusInd'],
+    'Yes Bank': ['Yes Bank'],
+    'IDFC First Bank': ['IDFC'],
+    'Federal Bank': ['Federal'],
+    'Bank of India': ['BOI'],
+  };
+
+  /// Fallback when the sender ID is not recognised: works out the bank from
+  /// the user's selected banks, the SMS text, or a saved account number.
+  Future<String?> _bankFromContent(String body) async {
+    final selected = _ref.read(setupProvider).selectedBankNames;
+    if (selected.length == 1) return selected.first;
+
+    final lower = body.toLowerCase();
+    // Longest names first so "Union Bank of India" wins over "Bank of India".
+    final byLength = [...selected]..sort((a, b) => b.length.compareTo(a.length));
+    for (final bank in byLength) {
+      if (lower.contains(bank.toLowerCase())) return bank;
+      for (final id in kBankSenderIds[bank] ?? const <String>[]) {
+        if (lower.contains(id.toLowerCase())) return bank;
+      }
+      for (final short in _bankShortNames[bank] ?? const <String>[]) {
+        final re = RegExp(r'\b' + RegExp.escape(short) + r'\b', caseSensitive: false);
+        if (re.hasMatch(body)) return bank;
+      }
+    }
+
+    final db = _ref.read(databaseProvider.notifier).databaseService;
+    if (db.isOpen) {
+      final refs = AccountNumberExtractor.extractAll(body);
+      if (refs.isNotEmpty) {
+        final rows = await db.fetchBankAccounts();
+        for (final row in rows) {
+          final saved = [row['last4'], row['card_last4']]
+              .whereType<String>()
+              .where((v) => v.isNotEmpty);
+          for (final v in saved) {
+            if (refs.any((r) => AccountNumberExtractor.matches(v, r.digits))) {
+              return row['bank_name'] as String?;
+            }
+          }
+        }
+      }
+    }
+
+    return selected.isNotEmpty ? selected.first : null;
+  }
+
+  /// Which bank an SMS sender belongs to. Handles carrier prefixes
+  /// ("VM-PNBSMS"), the newer TRAI suffixes ("JD-PNBSMS-S") and, like the
+  /// Android listener, senders that only contain a known ID.
+  static String? resolveBankName(String sender) {
+    final raw = sender.trim().toUpperCase();
+    final direct = kSenderIdToBankName[raw];
+    if (direct != null) return direct;
+
+    var id = raw.replaceAll(' ', '');
+    final prefix = RegExp(r'^[A-Z]{2}-(.+)$').firstMatch(id);
+    if (prefix != null) id = prefix.group(1)!;
+    id = id.replaceFirst(RegExp(r'-[A-Z]$'), '');
+    final stripped = kSenderIdToBankName[id];
+    if (stripped != null) return stripped;
+
+    final clean = raw.replaceAll(' ', '');
+    for (final e in kSenderIdToBankName.entries) {
+      final key = e.key.replaceAll(' ', '');
+      if (clean.contains(key) || (clean.length >= 5 && key.contains(clean))) {
+        return e.value;
+      }
+    }
+    return null;
   }
 
   /// Fetches the latest balance by checking ALL known sender IDs for the given bank name.
@@ -262,20 +382,6 @@ class SmsListenerService {
       }
     }
     return null;
-  }
-
-  /// Strips TRAI carrier prefix from sender ID.
-  /// e.g. "VM-PNBSMS" → "PNBSMS", "AX-SBIINB" → "SBIINB"
-  /// Keeps plain IDs like "PNBSMS" unchanged.
-  String _stripCarrierPrefix(String sender) {
-    final prefixPattern = RegExp(r'^[A-Z]{2}-(.+)$');
-    final match = prefixPattern.firstMatch(sender.toUpperCase());
-    if (match != null) {
-      final stripped = match.group(1)!;
-      print('📡 [SmsListenerService] Prefix stripped: "$sender" → "$stripped"');
-      return stripped;
-    }
-    return sender.toUpperCase();
   }
 }
 

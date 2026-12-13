@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/bank_sender_ids.dart';
 import '../../auth/providers/biometric_provider.dart';
+import '../../sms/services/capture_permissions.dart';
 import '../providers/setup_provider.dart';
 // 1. IMPORT THE BIOMETRIC PROVIDER
 
@@ -87,6 +88,11 @@ class _SetupBottomSheetState extends ConsumerState<SetupBottomSheet> with Widget
       );
       return;
     }
+
+    // SMS permission, battery optimisation and auto-start, so no bank SMS is
+    // missed. Not blocking: setup still finishes if the user says no.
+    await CapturePermissions.ensure(context);
+    if (!mounted) return;
 
     // Notice we don't check for biometrics here! It's 100% optional.
     await ref.read(setupProvider.notifier).completeSetup(_selectedBanks.toList());

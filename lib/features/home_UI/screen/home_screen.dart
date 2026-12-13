@@ -10,6 +10,7 @@ import '../../App/app_theme.dart';
 import '../../App/app_widgets.dart';
 import '../../auth/providers/biometric_provider.dart';
 import '../../sms/providers/balance_provider.dart';
+import '../../sms/services/capture_permissions.dart';
 import '../../transactions/providers/transaction_provider.dart';
 import '../provider/home_ui_provider.dart';
 
@@ -24,6 +25,9 @@ class HomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Users who set up before the zero-miss update get the SMS / battery /
+    // auto-start prompts once.
+    CapturePermissions.checkOncePerLaunch(context);
     final balanceState = ref.watch(balanceProvider);
     final txState      = ref.watch(transactionProvider);
     final isVisible    = ref.watch(balanceVisibilityProvider);

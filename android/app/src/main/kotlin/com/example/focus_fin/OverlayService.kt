@@ -18,15 +18,22 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import io.flutter.embedding.engine.FlutterEngineCache
-import io.flutter.plugin.common.MethodChannel
-import org.json.JSONArray
-import org.json.JSONObject
 
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var overlayView: View? = null
+
+    // Auto-closes the popup before Android's 3-minute limit for this kind of
+    // service; the SMS is then saved without a category instead of lost.
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var autoDismiss: Runnable? = null
+
+    // The SMS whose popup is on screen. If a second SMS arrives first, this
+    // one is saved without a category rather than dropped.
+    private class Pending(val rowId: Long, val sender: String, val body: String, val amount: String,
+                          val type: String, val timestamp: Long)
+    private var pending: Pending? = null
 
     companion object {
         const val EXTRA_SENDER    = "sender"
@@ -34,12 +41,15 @@ class OverlayService : Service() {
         const val EXTRA_AMOUNT    = "amount"
         const val EXTRA_TYPE      = "type"
         const val EXTRA_TIMESTAMP = "timestamp"
+        const val EXTRA_ROW_ID    = "rowId"
+        const val EXTRA_STARTED   = "startedAt"
 
         private const val ENGINE_ID        = "focusfin_sms_engine"
         private const val CHANNEL_NAME     = "com.focusfin.sms/receiver"
         private const val PREFS_NAME       = "FlutterSharedPreferences"
         private const val KEY_CAT_QUEUE    = "flutter.category_queue"
         private const val NOTIF_CHANNEL_ID = "focusfin_overlay"
+        private const val AUTO_DISMISS_MS  = 150_000L
 
         val CATEGORIES = listOf(
             "Food", "Travel", "Petrol", "Shopping", "Education",
@@ -48,11 +58,15 @@ class OverlayService : Service() {
 
         fun start(
             context: Context,
+            rowId: Long,
             sender: String, body: String,
             amount: String, type: String,
-            timestamp: Long
+            timestamp: Long,
+            startedAt: Long
         ) {
             val intent = Intent(context, OverlayService::class.java).apply {
+                putExtra(EXTRA_ROW_ID,    rowId)
+                putExtra(EXTRA_STARTED,   startedAt)
                 putExtra(EXTRA_SENDER,    sender)
                 putExtra(EXTRA_BODY,      body)
                 putExtra(EXTRA_AMOUNT,    amount)
@@ -81,17 +95,28 @@ class OverlayService : Service() {
         val amount    = intent.getStringExtra(EXTRA_AMOUNT)     ?: "?"
         val txType    = intent.getStringExtra(EXTRA_TYPE)       ?: "debited"
         val timestamp = intent.getLongExtra(EXTRA_TIMESTAMP, System.currentTimeMillis())
+        val rowId     = intent.getLongExtra(EXTRA_ROW_ID, -1L)
+        val startedAt = intent.getLongExtra(EXTRA_STARTED, android.os.SystemClock.elapsedRealtime())
 
-        showOverlay(sender, body, amount, txType, timestamp)
+        showOverlay(rowId, sender, body, amount, txType, timestamp)
+        val ms = android.os.SystemClock.elapsedRealtime() - startedAt
+        NativeSmsLog.add(this, "Popup on screen ${ms} ms after the SMS reached FocusFin")
         return START_NOT_STICKY
     }
 
     private fun showOverlay(
+        rowId: Long,
         sender: String, body: String,
         amount: String, type: String,
         timestamp: Long
     ) {
+        autoDismiss?.let { handler.removeCallbacks(it) }
+        pending?.let {
+            NativeSmsLog.add(this, "New SMS replaced popup: ₹${it.amount} saved without a category")
+            onCategorySelected(it.rowId, it.sender, it.body, it.amount, it.type, it.timestamp, "")
+        }
         dismissOverlay()
+        pending = Pending(rowId, sender, body, amount, type, timestamp)
 
         val dp = { v: Int ->
             TypedValue.applyDimension(
@@ -227,7 +252,8 @@ class OverlayService : Service() {
                         cornerRadius = dp(20).toFloat()
                         setStroke(dp(1), Color.parseColor("#CCCCCC"))
                     }
-                    onCategorySelected(sender, body, amount, type, timestamp, category)
+                    NativeSmsLog.add(this@OverlayService, "Category \"$category\" picked for ₹$amount")
+                    onCategorySelected(rowId, sender, body, amount, type, timestamp, category)
                     dismissOverlay()
                     stopSelf()
                 }
@@ -250,7 +276,13 @@ class OverlayService : Service() {
             setTextColor(Color.parseColor("#BBBBBB"))
             textSize = 11f
             gravity = Gravity.CENTER
-            setOnClickListener { dismissOverlay(); stopSelf() }
+            setOnClickListener {
+                // Keep the transaction; it shows up uncategorized in the app.
+                NativeSmsLog.add(this@OverlayService, "Popup dismissed: ₹$amount saved without a category")
+                onCategorySelected(rowId, sender, body, amount, type, timestamp, "")
+                dismissOverlay()
+                stopSelf()
+            }
         }
         card.addView(dismiss, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -276,57 +308,37 @@ class OverlayService : Service() {
 
         overlayView = card
         windowManager.addView(card, params)
-    }
 
-    private fun onCategorySelected(
-        sender: String, body: String,
-        amount: String, type: String,
-        timestamp: Long, category: String
-    ) {
-        val engine  = FlutterEngineCache.getInstance().get(ENGINE_ID)
-        val isAlive = engine != null && engine.dartExecutor.isExecutingDart
-
-        if (isAlive) {
-            val args = mapOf(
-                "sender"    to sender,
-                "body"      to body,
-                "amount"    to amount,
-                "type"      to type,
-                "timestamp" to timestamp,
-                "category"  to category
-            )
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                MethodChannel(engine!!.dartExecutor.binaryMessenger, CHANNEL_NAME)
-                    .invokeMethod("onCategorySelected", args)
+        autoDismiss = Runnable {
+            if (overlayView != null) {
+                NativeSmsLog.add(this, "Popup timed out: ₹$amount saved without a category")
+                onCategorySelected(rowId, sender, body, amount, type, timestamp, "")
+                dismissOverlay()
             }
-        } else {
-            saveToQueue(sender, body, amount, type, timestamp, category)
-        }
+            stopSelf()
+        }.also { handler.postDelayed(it, AUTO_DISMISS_MS) }
     }
 
-    private fun saveToQueue(
+    // Marks the stored SMS ready (with the picked category, or none when
+    // dismissed / timed out) and hands it to the app if it is running.
+    // If the app is closed or locked it stays in SmsStore until next open.
+    private fun onCategorySelected(
+        rowId: Long,
         sender: String, body: String,
         amount: String, type: String,
         timestamp: Long, category: String
     ) {
+        if (rowId < 0) return
         try {
-            val prefs    = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val existing = JSONArray(prefs.getString(KEY_CAT_QUEUE, "[]"))
-            existing.put(JSONObject().apply {
-                put("sender",    sender)
-                put("body",      body)
-                put("amount",    amount)
-                put("type",      type)
-                put("timestamp", timestamp)
-                put("category",  category)
-            })
-            prefs.edit().putString(KEY_CAT_QUEUE, existing.toString()).apply()
+            SmsStore.get(this).markReady(rowId, category)
         } catch (e: Exception) {
-            android.util.Log.e("OverlayService", "❌ Failed to save to queue: ${e.message}")
+            NativeSmsLog.add(this, "Could not update stored SMS: ${e.message}")
         }
+        SmsPipeline.deliverToFlutter(applicationContext, rowId, sender, body, timestamp, category)
     }
 
     private fun dismissOverlay() {
+        pending = null
         overlayView?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
             overlayView = null
@@ -351,7 +363,19 @@ class OverlayService : Service() {
         startForeground(1001, notif)
     }
 
+    // Android 14+: a shortService must stop when its time is up.
+    override fun onTimeout(startId: Int) {
+        pending?.let {
+            NativeSmsLog.add(this, "Popup timed out: ₹${it.amount} saved without a category")
+            onCategorySelected(it.rowId, it.sender, it.body, it.amount, it.type, it.timestamp, "")
+        }
+        dismissOverlay()
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        autoDismiss?.let { handler.removeCallbacks(it) }
+        autoDismiss = null
         dismissOverlay()
         super.onDestroy()
     }

@@ -1,14 +1,15 @@
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 
+import 'core/startup/firebase_startup.dart';
 import 'features/App/app_theme.dart';
 import 'features/App/theme_provider.dart';
 import 'features/home_UI/screen/home_screen.dart';
 import 'features/screens/login_screen.dart';
 import 'features/screens/sign_up_screen.dart';
 import 'features/sms/services/sms_service.dart';
+import 'features/splash/focusfin_splash.dart';
 import 'features/auth/providers/auth_provider.dart';
 import 'features/navigation/screens/main_layout_screen.dart';
 
@@ -16,12 +17,13 @@ import 'features/navigation/screens/main_layout_screen.dart';
 /// The engine cache ID must match the one in SmsBroadcastReceiver.kt
 const String kFlutterEngineId = 'focusfin_sms_engine';
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
   print('🚀 [main] WidgetsFlutterBinding initialized.');
 
-  await Firebase.initializeApp();
-  print('🚀 [main] Firebase initialized.');
+  // Start Firebase but don't wait for it: runApp() draws the first screen
+  // right away, and sign-in waits for Firebase on its own.
+  ensureFirebaseReady();
 
   // Register this engine in the cache so the native BroadcastReceiver
   // can reuse it instead of spinning up a new headless one.
@@ -62,14 +64,31 @@ class _AppWithSmsListener extends ConsumerStatefulWidget {
   ConsumerState<_AppWithSmsListener> createState() => _AppWithSmsListenerState();
 }
 
-class _AppWithSmsListenerState extends ConsumerState<_AppWithSmsListener> {
+class _AppWithSmsListenerState extends ConsumerState<_AppWithSmsListener>
+    with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     print('🚀 [_AppWithSmsListener] initState — starting SMS listener...');
     final appReadyFuture = ref.read(authProvider.notifier).waitUntilReady();
     // Initialize the Flutter-side SMS channel listener
     ref.read(smsListenerServiceProvider).initialize(appReadyFuture: appReadyFuture);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // Save anything Android kept (popup picks made while the app was locked
+  // or closed) each time the app comes back to the front.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(smsListenerServiceProvider).drainQueues();
+    }
   }
 
   @override
@@ -106,14 +125,8 @@ class AuthRouter extends ConsumerWidget {
 
     // 1. App just opened, checking Firebase and Local DB...
     if (authState.isCheckingAuth) {
-      return const Scaffold(
-        backgroundColor: Colors.white, // Feel free to change to AppColors.bgLight if you want!
-        body: Center(
-          child: CircularProgressIndicator(
-            color: Color(0xFF0F172A), // Or AppColors.textDarkL
-          ),
-        ),
-      );
+      // Animated splash while Firebase and the database get ready.
+      return const FocusFinSplash();
     }
 
     // 2. Firebase remembered them AND Local DB unlocked successfully!

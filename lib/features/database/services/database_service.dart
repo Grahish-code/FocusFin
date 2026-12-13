@@ -34,7 +34,7 @@ class DatabaseService {
     _database = await openDatabase(
       path,
       password: encryptionKey,
-      version: 3, // 👈 BUMPED TO 3 to trigger onUpgrade for budgets table
+      version: 4, // v4: bank_accounts table + transactions.account_id
       onCreate: _createTables,
       onUpgrade: _onUpgrade,
     );
@@ -59,7 +59,8 @@ class DatabaseService {
         source      TEXT,
         balance     REAL,
         raw_sms     TEXT,
-        created_at  TEXT NOT NULL
+        created_at  TEXT NOT NULL,
+        account_id  TEXT
       )
     ''');
     print('🗄️ [DatabaseService] ✅ transactions table created.');
@@ -76,6 +77,30 @@ class DatabaseService {
       )
     ''');
     print('🗄️ [DatabaseService] ✅ budgets table created.');
+
+    await _createBankAccountsTable(db);
+  }
+
+  static const _bankAccountsDdl = '''
+    CREATE TABLE IF NOT EXISTS bank_accounts (
+      id                TEXT PRIMARY KEY,
+      bank_name         TEXT NOT NULL,
+      last4             TEXT NOT NULL,
+      card_last4        TEXT,
+      nickname          TEXT,
+      manual_balance    REAL,
+      manual_balance_at TEXT,
+      is_confirmed      INTEGER NOT NULL DEFAULT 1,
+      created_at        TEXT NOT NULL,
+      UNIQUE(bank_name, last4)
+    )
+  ''';
+
+  Future<void> _createBankAccountsTable(Database db) async {
+    await db.execute(_bankAccountsDdl);
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_transactions_account ON transactions(account_id, date)');
+    print('🗄️ [DatabaseService] ✅ bank_accounts table created.');
   }
 
   // ─── Migration for existing installs ───────────────────────────────────────
@@ -117,6 +142,22 @@ class DatabaseService {
         print('🗄️ [DatabaseService] ⚠️ budgets table creation error: $e');
       }
     }
+
+    // v4: per-account tracking. Existing rows keep account_id = NULL and are
+    // linked later when the user saves that account's number.
+    if (oldVersion < 4) {
+      try {
+        await db.execute('ALTER TABLE transactions ADD COLUMN account_id TEXT');
+        print('🗄️ [DatabaseService] ✅ Added column: account_id');
+      } catch (e) {
+        print('🗄️ [DatabaseService] ⚠️ account_id column may already exist: $e');
+      }
+      try {
+        await _createBankAccountsTable(db);
+      } catch (e) {
+        print('🗄️ [DatabaseService] ⚠️ bank_accounts table creation error: $e');
+      }
+    }
   }
 
   // ─── Insert transaction ────────────────────────────────────────────────────
@@ -132,6 +173,7 @@ class DatabaseService {
     String? source,
     String? note,
     String? category,
+    String? accountId,
   }) async {
     if (_database == null || !_database!.isOpen) {
       print('🗄️ [DatabaseService] ❌ insertTransaction failed — DB not open.');
@@ -154,6 +196,7 @@ class DatabaseService {
           'balance':    balance,
           'raw_sms':    rawSms,
           'created_at': createdAt,
+          'account_id': accountId,
         },
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
@@ -343,6 +386,98 @@ class DatabaseService {
       print('🗄️ [DatabaseService] ❌ Update failed: $e');
       return false;
     }
+  }
+
+  // ─── BANK ACCOUNTS ─────────────────────────────────────────────────────────
+
+  Future<List<Map<String, dynamic>>> fetchBankAccounts() async {
+    if (!isOpen) return [];
+    return _database!.query('bank_accounts', orderBy: 'bank_name ASC, created_at ASC');
+  }
+
+  /// Inserts or replaces a bank account row.
+  Future<bool> upsertBankAccount(Map<String, dynamic> row) async {
+    if (!isOpen) return false;
+    try {
+      await _database!.insert('bank_accounts', row,
+          conflictAlgorithm: ConflictAlgorithm.replace);
+      return true;
+    } catch (e) {
+      print('🗄️ [DatabaseService] ❌ upsertBankAccount failed: $e');
+      return false;
+    }
+  }
+
+  Future<bool> updateBankAccount(String id, Map<String, dynamic> values) async {
+    if (!isOpen) return false;
+    try {
+      await _database!.update('bank_accounts', values, where: 'id = ?', whereArgs: [id]);
+      return true;
+    } catch (e) {
+      print('🗄️ [DatabaseService] ❌ updateBankAccount failed: $e');
+      return false;
+    }
+  }
+
+  /// Removes the account. Its transactions stay but are unlinked.
+  Future<bool> deleteBankAccount(String id) async {
+    if (!isOpen) return false;
+    try {
+      await _database!.transaction((txn) async {
+        await txn.update('transactions', {'account_id': null},
+            where: 'account_id = ?', whereArgs: [id]);
+        await txn.delete('bank_accounts', where: 'id = ?', whereArgs: [id]);
+      });
+      return true;
+    } catch (e) {
+      print('🗄️ [DatabaseService] ❌ deleteBankAccount failed: $e');
+      return false;
+    }
+  }
+
+  /// Latest SMS transaction for this account that carried an "Avl Bal".
+  Future<Map<String, dynamic>?> fetchLatestBalanceForAccount(String accountId) async {
+    if (!isOpen) return null;
+    final rows = await _database!.query(
+      'transactions',
+      where: 'account_id = ? AND balance IS NOT NULL',
+      whereArgs: [accountId],
+      orderBy: 'date DESC',
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  /// Credits minus debits for this account strictly after [afterIso].
+  Future<double> netChangeForAccountSince(String accountId, String afterIso) async {
+    if (!isOpen) return 0;
+    final rows = await _database!.rawQuery('''
+      SELECT COALESCE(SUM(CASE WHEN type = 'credit' THEN amount ELSE -amount END), 0) AS net
+      FROM transactions
+      WHERE account_id = ? AND date > ?
+    ''', [accountId, afterIso]);
+    return (rows.first['net'] as num?)?.toDouble() ?? 0;
+  }
+
+  /// SMS transactions of a bank that are not linked to any account yet.
+  Future<List<Map<String, dynamic>>> fetchUnlinkedSmsTransactions(String bankName) async {
+    if (!isOpen) return [];
+    return _database!.query(
+      'transactions',
+      columns: ['id', 'raw_sms'],
+      where: 'account_id IS NULL AND source = ? AND raw_sms IS NOT NULL',
+      whereArgs: [bankName],
+    );
+  }
+
+  Future<void> linkTransactionsToAccount(List<String> txIds, String accountId) async {
+    if (!isOpen || txIds.isEmpty) return;
+    final batch = _database!.batch();
+    for (final id in txIds) {
+      batch.update('transactions', {'account_id': accountId},
+          where: 'id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
   }
 
   // ─── Close ─────────────────────────────────────────────────────────────────
